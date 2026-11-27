@@ -277,14 +277,61 @@
       });
     };
 
-    // 统一逻辑：原框已有文字时先清空，再按空框走一遍粘贴
+    // 统一逻辑：原框已有文字时先清空，确认已清空后再粘贴（绝不在未清空时把全文重复贴上去）
     if (existing.length > 0) {
+      const curRaw = (t.innerText || '').replace(/\n+$/, '');
+      const isMac = /Mac/i.test(navigator.platform || '');
       t.focus();
       try {
         document.execCommand('selectAll', false, null);
-        document.execCommand('delete', false, null);
       } catch (e) {}
-      setTimeout(next, 80);
+      t.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'a',
+          code: 'KeyA',
+          keyCode: 65,
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      // 等 80ms 让 Lexical 同步全选选区，再派发删除事件
+      setTimeout(() => {
+        try {
+          t.dispatchEvent(
+            new InputEvent('beforeinput', {
+              inputType: 'deleteContentBackward',
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+        } catch (e) {}
+        t.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Backspace',
+            code: 'Backspace',
+            keyCode: 8,
+            which: 8,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        waitFor(() => !norm(t.innerText), 450, (cleared) => {
+          if (cleared) return next();
+          // 兜底：如果仍未清空，绝不重复粘贴全文；仅追加场景只贴新增部分，否则提示手动清空
+          if (v.startsWith(curRaw)) {
+            const delta = v.slice(curRaw.length);
+            const dc = Array.from(delta);
+            chunks.length = 0;
+            if (dc.length <= LIMIT) chunks.push(delta);
+            else for (let i = 0; i < dc.length; i += CHUNK) chunks.push(dc.slice(i, i + CHUNK).join(''));
+            return next();
+          }
+          openBox(v);
+          toast('未能清空原框旧文字，请先清空原框后再试（内容已保留）');
+        });
+      }, 80);
     } else {
       next();
     }
