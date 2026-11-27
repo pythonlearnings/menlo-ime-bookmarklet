@@ -49,6 +49,19 @@
     tick();
   };
 
+  const fireKey = (el, key, code, keyCode, extra) =>
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key,
+        code,
+        keyCode,
+        which: keyCode,
+        bubbles: true,
+        cancelable: true,
+        ...extra,
+      })
+    );
+
   // 聚焦并把光标折叠到 Lexical 最内层末尾（同时取消任何选中状态）
   const focusEnd = (t) => {
     t.focus();
@@ -78,6 +91,7 @@
 
   let compEndAt = 0;
   let draft = '';
+  let stopJob = null;
 
   const toast = (msg, ms = 2200) => {
     const old = document.getElementById('__zh_toast');
@@ -165,25 +179,25 @@
   };
 
   const sendNow = (t) => {
-    // 发送前取消任何选中状态，避免选区导致 Enter 发送失败
     focusEnd(t);
     const before = norm(t.innerText);
-    t.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        which: 13,
-        bubbles: true,
-        cancelable: true,
-      })
-    );
+    fireKey(t, 'Enter', 'Enter', 13);
     waitFor(() => !t.isConnected || norm(t.innerText) !== before, 800, (ok) => {
       if (ok) return;
       const btn = findSendBtn(t);
       if (btn) btn.click();
       else toast('已填入，但未找到发送按钮，请手动发送');
     });
+  };
+
+  const splitChunks = (s) => {
+    const chars = Array.from(s);
+    if (chars.length <= LIMIT) return [s];
+    const out = [];
+    for (let i = 0; i < chars.length; i += CHUNK) {
+      out.push(chars.slice(i, i + CHUNK).join(''));
+    }
+    return out;
   };
 
   const commitText = (v, autoSend) => {
@@ -197,7 +211,6 @@
       return;
     }
 
-    // 原框里已经是这段文字：不用重贴，直接发送
     const existing = norm(t.innerText);
     if (norm(v) === existing) {
       draft = '';
@@ -205,14 +218,39 @@
       return;
     }
 
-    const chars = Array.from(v);
-    const chunks = [];
-    if (chars.length <= LIMIT) {
-      chunks.push(v);
-    } else {
-      for (let i = 0; i < chars.length; i += CHUNK) {
-        chunks.push(chars.slice(i, i + CHUNK).join(''));
+    const chunks = splitChunks(v);
+    const totalChars = Array.from(v).length;
+    let idx = 0;
+    let aborted = false;
+    let gapTimer = 0;
+
+    const finishJob = () => {
+      clearTimeout(gapTimer);
+      document.removeEventListener('keydown', onEsc, true);
+      stopJob = null;
+    };
+
+    const abortNow = (msg) => {
+      if (aborted) return;
+      aborted = true;
+      finishJob();
+      const rest = chunks.slice(idx).join('');
+      if (rest && navigator.clipboard) navigator.clipboard.writeText(rest).catch(() => {});
+      if (rest) openBox(rest);
+      if (msg) toast(msg);
+    };
+
+    const onEsc = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        abortNow('已中止分段填入，剩余内容已保留');
       }
+    };
+
+    if (chunks.length > 1) {
+      if (stopJob) stopJob();
+      stopJob = () => abortNow();
+      document.addEventListener('keydown', onEsc, true);
     }
 
     const pasteOne = (piece, cb) => {
@@ -225,6 +263,7 @@
 
       focusEnd(t);
       setTimeout(() => {
+        if (aborted) return;
         try {
           const dt = new DataTransfer();
           dt.setData('text/plain', piece);
@@ -239,15 +278,17 @@
 
         if (!needle) return setTimeout(() => cb(isUsable(t)), 100);
         waitFor(hasNew, 900, (ok) => {
+          if (aborted) return;
           if (!ok) return cb(false);
-          setTimeout(() => cb(isUsable(t) && hasNew()), 120);
+          setTimeout(() => !aborted && cb(isUsable(t) && hasNew()), 120);
         });
       }, 100);
     };
 
-    let idx = 0;
     const next = () => {
+      if (aborted) return;
       if (idx >= chunks.length) {
+        finishJob();
         draft = '';
         if (autoSend) sendNow(t);
         return;
@@ -255,16 +296,14 @@
       if (chunks.length > 1) {
         const msg =
           idx === 0
-            ? `共 ${chars.length} 字（超 ${LIMIT}），将分 ${chunks.length} 段填入（1/${chunks.length}）…`
-            : `正在分段填入（${idx + 1}/${chunks.length}）…`;
+            ? `共 ${totalChars} 字，分 ${chunks.length} 段填入（1/${chunks.length}，按 Esc 可中止）…`
+            : `正在分段填入（${idx + 1}/${chunks.length}，按 Esc 可中止）…`;
         toast(msg, GAP + 800);
       }
       pasteOne(chunks[idx], (ok) => {
+        if (aborted) return;
         if (!ok) {
-          const rest = chunks.slice(idx).join('');
-          if (navigator.clipboard) navigator.clipboard.writeText(rest).catch(() => {});
-          openBox(rest);
-          toast(
+          abortNow(
             chunks.length > 1
               ? `第 ${idx + 1}/${chunks.length} 段未生效，剩余内容已保留`
               : '自动填入未生效，内容已保留（且已复制到剪贴板）'
@@ -272,32 +311,21 @@
           return;
         }
         idx++;
-        if (idx < chunks.length) setTimeout(next, GAP);
+        if (idx < chunks.length) gapTimer = setTimeout(next, GAP);
         else next();
       });
     };
 
-    // 统一逻辑：原框已有文字时先清空，确认已清空后再粘贴（绝不在未清空时把全文重复贴上去）
+    // 统一逻辑：原框已有文字时先清空，确认已清空后再粘贴
     if (existing.length > 0) {
-      const curRaw = (t.innerText || '').replace(/\n+$/, '');
       const isMac = /Mac/i.test(navigator.platform || '');
       t.focus();
       try {
         document.execCommand('selectAll', false, null);
       } catch (e) {}
-      t.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: 'a',
-          code: 'KeyA',
-          keyCode: 65,
-          ctrlKey: !isMac,
-          metaKey: isMac,
-          bubbles: true,
-          cancelable: true,
-        })
-      );
-      // 等 80ms 让 Lexical 同步全选选区，再派发删除事件
+      fireKey(t, 'a', 'KeyA', 65, { ctrlKey: !isMac, metaKey: isMac });
       setTimeout(() => {
+        if (aborted) return;
         try {
           t.dispatchEvent(
             new InputEvent('beforeinput', {
@@ -307,27 +335,11 @@
             })
           );
         } catch (e) {}
-        t.dispatchEvent(
-          new KeyboardEvent('keydown', {
-            key: 'Backspace',
-            code: 'Backspace',
-            keyCode: 8,
-            which: 8,
-            bubbles: true,
-            cancelable: true,
-          })
-        );
+        fireKey(t, 'Backspace', 'Backspace', 8);
         waitFor(() => !norm(t.innerText), 450, (cleared) => {
+          if (aborted) return;
           if (cleared) return next();
-          // 兜底：如果仍未清空，绝不重复粘贴全文；仅追加场景只贴新增部分，否则提示手动清空
-          if (v.startsWith(curRaw)) {
-            const delta = v.slice(curRaw.length);
-            const dc = Array.from(delta);
-            chunks.length = 0;
-            if (dc.length <= LIMIT) chunks.push(delta);
-            else for (let i = 0; i < dc.length; i += CHUNK) chunks.push(dc.slice(i, i + CHUNK).join(''));
-            return next();
-          }
+          finishJob();
           openBox(v);
           toast('未能清空原框旧文字，请先清空原框后再试（内容已保留）');
         });
@@ -410,7 +422,6 @@
       }
     };
 
-    // 自动读入原框已有的文字（优先级：失败恢复 > 未提交草稿 > 原框现有文字）
     const existingText = (tEl.innerText || '').replace(/\n+$/, '');
     ta.value = restore || draft || existingText;
     updateUI();
@@ -487,6 +498,7 @@
   document.addEventListener('click', onClick, true);
 
   window.__zhAutoOff = () => {
+    if (stopJob) stopJob();
     document.removeEventListener('click', onClick, true);
     window.removeEventListener('resize', onResize);
     clearInterval(timer);
